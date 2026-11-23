@@ -1,0 +1,1582 @@
+#!/usr/bin/env bash
+#
+# nginx-mainline-update.sh
+#
+# Build and install the latest official NGINX mainline release from source on
+# Fedora (x86_64), using the layout of the Fedora RPM build:
+#   binary   /usr/bin/nginx
+#   modules  /usr/lib64/nginx/modules
+#   config   /etc/nginx            (never overwritten)
+#   prefix   /usr/share/nginx
+#
+# Safety model
+#   * Source tarballs are accepted only with a valid detached signature made by
+#     one of the pinned release-signing key fingerprints below.
+#   * Build and "make install" happen in a private work directory (DESTDIR
+#     staging). Nothing outside the work directory is touched until you confirm.
+#   * Every file the installer replaces is copied into a backup directory first
+#     and recorded in a manifest. On any failure the manifest is replayed in
+#     reverse (automatic rollback). The same manifest drives --rollback.
+#   * Existing config files, unit files, directories and SELinux labels are
+#     never overwritten or relabelled. Only files this script creates are
+#     labelled with restorecon.
+#
+# Run with --help for usage.
+
+set -Eeuo pipefail
+shopt -s inherit_errexit
+umask 022
+export LC_ALL=C
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin
+
+readonly SCRIPT_VERSION="1.0.0"
+readonly SCRIPT_NAME="nginx-mainline-update"
+
+# --------------------------------------------------------------------------
+# Installation layout (taken from the previous build's "nginx -V")
+# --------------------------------------------------------------------------
+readonly NGINX_BIN="/usr/bin/nginx"
+readonly NGINX_PREFIX="/usr/share/nginx"
+readonly NGINX_MODULES_DIR="/usr/lib64/nginx/modules"
+readonly NGINX_CONF_DIR="/etc/nginx"
+readonly NGINX_CONF="/etc/nginx/nginx.conf"
+readonly NGINX_LOG_DIR="/var/log/nginx"
+readonly NGINX_LIB_DIR="/var/lib/nginx"
+readonly NGINX_TMP_DIR="/var/lib/nginx/tmp"
+readonly NGINX_USER="nginx"
+readonly NGINX_GROUP="nginx"
+readonly SERVICE="nginx.service"
+readonly UNIT_ADMIN_PATH="/etc/systemd/system/nginx.service"
+readonly LOADER_DIR="/usr/share/nginx/modules"
+readonly HTML_DIR="/usr/share/nginx/html"
+
+readonly NGINX_ORG="https://nginx.org"
+readonly DOWNLOAD_PAGE="${NGINX_ORG}/en/download.html"
+
+# --------------------------------------------------------------------------
+# Pinned NGINX release-signing keys: "<key file on nginx.org/keys/> <fingerprint>"
+# Fingerprints were checked against https://nginx.org/en/pgp_keys.html and
+# keyserver.ubuntu.com. nginx 1.31.x tarballs are signed by Sergey Kandaurov.
+# The package/repository key (nginx_signing.key) is deliberately NOT trusted
+# for source tarballs, and the expired sb.key is not trusted either.
+# --------------------------------------------------------------------------
+readonly -a TRUSTED_KEYS=(
+    "pluknet.key D6786CE303D9A9022998DC6CC8464D549AF75C0A" # Sergey Kandaurov
+    "arut.key 43387825DDB1BB97EC36BA5D007C8D7C15D87369"    # Roman Arutyunyan
+    "thresh.key 13C82A63B603576156E30A4EA0EA981B66B0D967"  # Konstantin Pavlov
+)
+
+# --------------------------------------------------------------------------
+# Compiler / linker flags: the original Fedora flags, except that
+# "-specs=/usr/lib/rpm/redhat/redhat-package-notes" is dropped from the linker
+# flags. That spec reads RPM_ARCH etc. from the environment and makes gcc fail
+# ("environment variable 'RPM_ARCH' not defined") outside rpmbuild.
+# --------------------------------------------------------------------------
+readonly CC_OPT='-O2 -flto=auto -ffat-lto-objects -fexceptions -g -grecord-gcc-switches -pipe -Wall -Wno-complain-wrong-lang -Werror=format-security -Wp,-U_FORTIFY_SOURCE,-D_FORTIFY_SOURCE=3 -Wp,-D_GLIBCXX_ASSERTIONS -specs=/usr/lib/rpm/redhat/redhat-hardened-cc1 -fstack-protector-strong -specs=/usr/lib/rpm/redhat/redhat-annobin-cc1 -m64 -march=x86-64 -mtune=generic -fasynchronous-unwind-tables -fstack-clash-protection -fcf-protection -mtls-dialect=gnu2 -fno-omit-frame-pointer -mno-omit-leaf-frame-pointer'
+readonly LD_OPT='-Wl,-z,relro -Wl,--as-needed -Wl,-z,pack-relative-relocs -Wl,-z,now -specs=/usr/lib/rpm/redhat/redhat-hardened-ld -specs=/usr/lib/rpm/redhat/redhat-hardened-ld-errors -specs=/usr/lib/rpm/redhat/redhat-annobin-cc1 -Wl,--build-id=sha1'
+readonly -a REQUIRED_SPEC_FILES=(
+    /usr/lib/rpm/redhat/redhat-hardened-cc1
+    /usr/lib/rpm/redhat/redhat-annobin-cc1
+    /usr/lib/rpm/redhat/redhat-hardened-ld
+    /usr/lib/rpm/redhat/redhat-hardened-ld-errors
+)
+
+# --------------------------------------------------------------------------
+# configure arguments: the original ones with these changes
+#   added:    --with-http_json_module
+#   removed:  --with-debug, --with-google_perftools_module,
+#             --with-openssl-opt=enable-ktls (system OpenSSL is used),
+#             --with-pcre (no bundled PCRE; system PCRE2 is auto-detected),
+#             --without-engine (not an upstream option; configure rejects it)
+# --------------------------------------------------------------------------
+readonly -a CONFIGURE_ARGS=(
+    --prefix=/usr/share/nginx
+    --sbin-path=/usr/bin/nginx
+    --modules-path=/usr/lib64/nginx/modules
+    --conf-path=/etc/nginx/nginx.conf
+    --error-log-path=/var/log/nginx/error.log
+    --http-log-path=/var/log/nginx/access.log
+    --http-client-body-temp-path=/var/lib/nginx/tmp/client_body
+    --http-proxy-temp-path=/var/lib/nginx/tmp/proxy
+    --http-fastcgi-temp-path=/var/lib/nginx/tmp/fastcgi
+    --http-uwsgi-temp-path=/var/lib/nginx/tmp/uwsgi
+    --http-scgi-temp-path=/var/lib/nginx/tmp/scgi
+    --pid-path=/run/nginx.pid
+    --lock-path=/run/lock/subsys/nginx
+    --user=nginx
+    --group=nginx
+    --with-compat
+    --with-file-aio
+    --with-http_addition_module
+    --with-http_auth_request_module
+    --with-http_dav_module
+    --with-http_degradation_module
+    --with-http_flv_module
+    --with-http_geoip_module=dynamic
+    --with-stream_geoip_module=dynamic
+    --with-http_gunzip_module
+    --with-http_gzip_static_module
+    --with-http_image_filter_module=dynamic
+    --with-http_json_module
+    --with-http_mp4_module
+    --with-http_perl_module=dynamic
+    --with-http_random_index_module
+    --with-http_realip_module
+    --with-http_secure_link_module
+    --with-http_slice_module
+    --with-http_ssl_module
+    --with-http_stub_status_module
+    --with-http_sub_module
+    --with-http_v2_module
+    --with-http_v3_module
+    --with-http_xslt_module=dynamic
+    --with-mail=dynamic
+    --with-mail_ssl_module
+    --with-pcre-jit
+    --with-stream=dynamic
+    --with-stream_realip_module
+    --with-stream_ssl_module
+    --with-stream_ssl_preread_module
+    --with-threads
+    "--with-cc-opt=${CC_OPT}"
+    "--with-ld-opt=${LD_OPT}"
+)
+# Options that must NOT appear in the final build.
+readonly -a FORBIDDEN_ARGS=(--with-debug --with-google_perftools_module --with-control-api --with-openssl-opt --with-pcre= "--with-pcre ")
+
+# Dynamic modules the build must produce (stream first: stream_geoip needs it).
+readonly -a DYNAMIC_MODULES=(
+    ngx_stream_module.so
+    ngx_stream_geoip_module.so
+    ngx_mail_module.so
+    ngx_http_geoip_module.so
+    ngx_http_image_filter_module.so
+    ngx_http_perl_module.so
+    ngx_http_xslt_filter_module.so
+)
+
+# Standard files "make install" would add to /etc/nginx when absent.
+readonly -a DEFAULT_CONF_FILES=(mime.types fastcgi_params fastcgi.conf scgi_params uwsgi_params koi-utf koi-win win-utf)
+
+# RPM capabilities needed to build.
+readonly -a BUILD_DEPS=(
+    gcc make binutils redhat-rpm-config annobin-plugin-gcc
+    pcre2-devel openssl-devel zlib-devel
+    gd-devel libxslt-devel libxml2-devel GeoIP-devel
+    perl-devel "perl(ExtUtils::Embed)" "perl(ExtUtils::MakeMaker)"
+)
+readonly -a REQUIRED_TOOLS=(curl gpg gpgv tar gzip sha256sum flock install systemctl rpm getent sort awk sed grep df find stat realpath tac nproc perl)
+
+# --------------------------------------------------------------------------
+# Runtime state
+# --------------------------------------------------------------------------
+DRY_RUN=0
+BUILD_ONLY=0
+ASSUME_YES=0
+FORCE=0
+ALLOW_DOWNGRADE=0
+PIN_VERSION=""
+INSTALL_DEPS=0
+NO_START=0
+ENABLE_SERVICE=0
+CREATE_LOADERS=0
+ADD_DEFAULTS=1
+JOBS=""
+BASE_DIR=""
+ROLLBACK_DIR=""
+
+RUN_ID="$(date '+%Y%m%d-%H%M%S')"
+LOG_FILE=""
+RUN_DIR=""
+DL_DIR=""
+SRC_DIR=""
+STAGE_DIR=""
+BACKUP_DIR=""
+MANIFEST=""
+TARGET_VERSION=""
+INSTALLED_VERSION=""
+PERL_VENDORARCH=""
+SELINUX_ON=0
+UNIT_EXISTS=0
+SERVICE_WAS_ACTIVE=0
+INSTALL_STARTED=0
+SUCCESS=0
+ROLLBACK_RUNNING=0
+DRY_PROBLEMS=0
+LOCK_FD=""
+declare -a ALLOWED_PATHS=()
+declare -a MISSING_DEPS=()
+declare -A REFERENCED_MODULES=()
+
+# --------------------------------------------------------------------------
+# Logging
+# --------------------------------------------------------------------------
+ts() { date '+%Y-%m-%d %H:%M:%S'; }
+log() { printf '%s [INFO ] %s\n' "$(ts)" "$*"; }
+warn() { printf '%s [WARN ] %s\n' "$(ts)" "$*" >&2; }
+err() { printf '%s [ERROR] %s\n' "$(ts)" "$*" >&2; }
+plan() { printf '%s [PLAN ] %s\n' "$(ts)" "$*"; }
+die() {
+    err "$*"
+    exit 1
+}
+# In dry-run mode, record a blocking problem and continue; otherwise abort.
+problem() {
+    if ((DRY_RUN)); then
+        err "BLOCKER: $*"
+        DRY_PROBLEMS=$((DRY_PROBLEMS + 1))
+    else
+        die "$*"
+    fi
+}
+
+on_err() {
+    local rc=$1 line=$2 cmd=$3
+    ((ROLLBACK_RUNNING)) && return 0
+    err "Command failed (exit ${rc}) at line ${line}: ${cmd}"
+}
+
+on_exit() {
+    local rc=$?
+    trap - ERR
+    set +e
+    if ((INSTALL_STARTED == 1 && SUCCESS == 0)); then
+        err "Update failed after installation had started. Rolling back automatically."
+        if rollback "$BACKUP_DIR" auto; then
+            err "Rollback finished. The system is back to its previous state."
+        else
+            err "Rollback finished WITH ERRORS. Check the log and ${BACKUP_DIR} manually."
+        fi
+        ((rc == 0)) && rc=1
+    fi
+    if ((rc != 0)); then
+        err "Finished with errors (exit ${rc})."
+    fi
+    [[ -n $LOG_FILE ]] && printf '%s [INFO ] Log file: %s\n' "$(ts)" "$LOG_FILE"
+    exit "$rc"
+}
+
+trap 'on_err "$?" "$LINENO" "$BASH_COMMAND"' ERR
+trap on_exit EXIT
+trap 'err "Interrupted by signal."; exit 130' INT TERM HUP
+
+# --------------------------------------------------------------------------
+# Usage
+# --------------------------------------------------------------------------
+usage() {
+    cat <<EOF
+${SCRIPT_NAME} ${SCRIPT_VERSION}
+Build and install the latest NGINX mainline release from verified source.
+
+Usage: sudo $0 [options]
+
+Modes
+  (default)                 Check, download, verify, build, confirm, back up, install,
+                            test, restart/start nginx. Rolls back on failure.
+  --dry-run                 Read-only: detect versions, check the system, download and
+                            verify the source into the work directory, print the plan.
+                            No build, no package installs, no system changes.
+  --build-only              Download, verify, build and stage in the work directory and
+                            smoke-test the new binary and modules. No system changes.
+  --rollback DIR            Undo a previous run using its backup directory
+                            (DIR is under <base-dir>/backups/).
+
+Options
+  -y, --yes                 Do not ask for confirmation before installing.
+  --version X.Y.Z           Use this release instead of the latest mainline
+                            (signature is still verified).
+  --force                   Rebuild even if that version is already installed.
+  --allow-downgrade         Allow installing an older version than the installed one.
+  --install-deps            Install missing build dependencies with dnf.
+                            (They are never removed.)
+  --no-start                Do not start nginx if it is not running.
+  --enable                  Also run "systemctl enable nginx.service".
+  --create-module-loaders   Create /usr/share/nginx/modules/mod-*.conf with load_module
+                            lines for built modules not already loaded by your config
+                            (Fedora RPM layout). Existing files are never overwritten.
+  --no-default-files        Do not add missing standard files (mime.types, fastcgi.conf,
+                            koi-utf, ...) to /etc/nginx. Existing files are never touched.
+  --jobs N                  Parallel make jobs (default: nproc).
+  --base-dir DIR            Work/backup/log directory
+                            (default: /root/nginx-mainline-updater).
+  -h, --help                Show this help.
+EOF
+}
+
+parse_args() {
+    while (($#)); do
+        case $1 in
+        --dry-run) DRY_RUN=1 ;;
+        --build-only) BUILD_ONLY=1 ;;
+        -y | --yes) ASSUME_YES=1 ;;
+        --force) FORCE=1 ;;
+        --allow-downgrade) ALLOW_DOWNGRADE=1 ;;
+        --install-deps) INSTALL_DEPS=1 ;;
+        --no-start) NO_START=1 ;;
+        --enable) ENABLE_SERVICE=1 ;;
+        --create-module-loaders) CREATE_LOADERS=1 ;;
+        --no-default-files) ADD_DEFAULTS=0 ;;
+        --version)
+            (($# >= 2)) || die "--version needs an argument"
+            PIN_VERSION=$2
+            shift
+            ;;
+        --jobs)
+            (($# >= 2)) || die "--jobs needs an argument"
+            JOBS=$2
+            shift
+            ;;
+        --base-dir)
+            (($# >= 2)) || die "--base-dir needs an argument"
+            BASE_DIR=$2
+            shift
+            ;;
+        --rollback)
+            (($# >= 2)) || die "--rollback needs an argument"
+            ROLLBACK_DIR=$2
+            shift
+            ;;
+        -h | --help)
+            usage
+            exit 0
+            ;;
+        *) die "Unknown option: $1 (see --help)" ;;
+        esac
+        shift
+    done
+
+    if [[ -n $PIN_VERSION && ! $PIN_VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        die "--version must look like X.Y.Z"
+    fi
+    if [[ -n $JOBS && ! $JOBS =~ ^[1-9][0-9]*$ ]]; then
+        die "--jobs must be a positive integer"
+    fi
+    if ((DRY_RUN + BUILD_ONLY > 1)); then
+        die "--dry-run and --build-only cannot be combined"
+    fi
+    if [[ -n $ROLLBACK_DIR ]] && ((DRY_RUN || BUILD_ONLY)); then
+        die "--rollback cannot be combined with --dry-run or --build-only"
+    fi
+}
+
+# --------------------------------------------------------------------------
+# Generic helpers
+# --------------------------------------------------------------------------
+version_gt() { # version_gt A B  -> true if A > B
+    [[ $1 != "$2" && "$(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -n 1)" == "$1" ]]
+}
+
+readonly -a CURL_OPTS=(
+    --proto '=https' --proto-redir '=https' --tlsv1.2
+    --fail --silent --show-error --location
+    --retry 3 --retry-delay 3 --connect-timeout 20 --max-time 600
+    --max-filesize 67108864
+    --user-agent "${SCRIPT_NAME}/${SCRIPT_VERSION}"
+)
+
+# download URL DEST: atomic (via .part), never leaves a partial file behind.
+download() {
+    local url=$1 dest=$2
+    rm -f -- "${dest}.part"
+    log "Downloading ${url}"
+    if ! curl "${CURL_OPTS[@]}" -o "${dest}.part" -- "$url"; then
+        rm -f -- "${dest}.part"
+        die "Download failed: ${url}"
+    fi
+    [[ -s "${dest}.part" ]] || {
+        rm -f -- "${dest}.part"
+        die "Downloaded file is empty: ${url}"
+    }
+    mv -f -- "${dest}.part" "$dest"
+}
+
+# run_to_log LOGFILE CMD...: run a command, output to LOGFILE, show tail on failure.
+run_to_log() {
+    local logfile=$1
+    shift
+    log "Running: $* (output: ${logfile})"
+    if ! "$@" >>"$logfile" 2>&1; then
+        err "Command failed: $*"
+        err "Last lines of ${logfile}:"
+        tail -n 40 -- "$logfile" >&2 || true
+        return 1
+    fi
+}
+
+init_allowed_paths() {
+    if command -v perl >/dev/null 2>&1; then
+        PERL_VENDORARCH="$(perl -MConfig -e 'print $Config{installvendorarch}')"
+    fi
+    ALLOWED_PATHS=(
+        "$NGINX_BIN"
+        /usr/lib64/nginx
+        "$NGINX_PREFIX"
+        "$NGINX_CONF_DIR"
+        "$UNIT_ADMIN_PATH"
+        "$NGINX_LIB_DIR"
+        "$NGINX_LOG_DIR"
+    )
+    if [[ $PERL_VENDORARCH == /* ]]; then
+        ALLOWED_PATHS+=("${PERL_VENDORARCH}/nginx.pm" "${PERL_VENDORARCH}/auto/nginx")
+    fi
+}
+
+# path_is_allowed PATH: absolute, no ./.. or //, no tab/newline, within ALLOWED_PATHS.
+path_is_allowed() {
+    local p=$1 a
+    [[ $p == /* ]] || return 1
+    [[ $p != *$'\n'* && $p != *$'\t'* ]] || return 1
+    case "${p}/" in
+    */../* | */./* | *//*) return 1 ;;
+    esac
+    # Temporary files used for atomic replacement: <dir>/.<name>.new.<pid> and
+    # <dir>/.<name>.restore.<pid> are allowed when <dir>/<name> is allowed.
+    local base=${p##*/}
+    if [[ $base =~ ^\.(.+)\.(new|restore)\.[0-9]+$ ]]; then
+        p="${p%/*}/${BASH_REMATCH[1]}"
+    fi
+    for a in "${ALLOWED_PATHS[@]}"; do
+        if [[ $p == "$a" || $p == "$a"/* ]]; then
+            return 0
+        fi
+    done
+    return 1
+}
+require_allowed_path() {
+    path_is_allowed "$1" || die "Refusing to modify path outside the allowed set: $1"
+}
+
+relabel() {
+    if ((SELINUX_ON)); then
+        restorecon -v -- "$1" || warn "restorecon failed for $1"
+    fi
+}
+
+manifest_add() {
+    printf '%s\t%s\n' "$1" "$2" >>"$MANIFEST"
+}
+
+state_set() {
+    printf '%s=%s\n' "$1" "$2" >>"$BACKUP_DIR/state.env"
+}
+state_get() { # state_get DIR KEY -> last value
+    local f="$1/state.env"
+    [[ -f $f ]] || return 0
+    awk -F= -v k="$2" '$1 == k { v = substr($0, length(k) + 2) } END { print v }' "$f"
+}
+
+backup_file() {
+    local p=$1
+    local dst="${BACKUP_DIR}/files${p}"
+    mkdir -p -- "$(dirname -- "$dst")"
+    cp -a --preserve=all -- "$p" "$dst"
+}
+
+# install_file SRC DEST MODE OWNER GROUP
+install_file() {
+    local src=$1 dest=$2 mode=$3 owner=$4 group=$5
+    require_allowed_path "$dest"
+    [[ -f $src && ! -L $src ]] || die "Missing staged file: ${src}"
+    local dir
+    dir="$(dirname -- "$dest")"
+    [[ -d $dir ]] || die "Target directory does not exist: ${dir}"
+    local tmp="${dir}/.${dest##*/}.new.$$"
+
+    if [[ -e $dest || -L $dest ]]; then
+        [[ -f $dest && ! -L $dest ]] || die "Refusing to replace non-regular file: ${dest}"
+        backup_file "$dest"
+        manifest_add replaced "$dest"
+    else
+        manifest_add created "$dest"
+    fi
+    manifest_add created "$tmp"
+    install -m "$mode" -o "$owner" -g "$group" -T -- "$src" "$tmp"
+    mv -fT -- "$tmp" "$dest"
+    relabel "$dest"
+    log "Installed ${dest} (${mode} ${owner}:${group})"
+}
+
+# install_if_absent SRC DEST MODE: never overwrites an existing path.
+install_if_absent() {
+    local src=$1 dest=$2 mode=$3
+    if [[ -e $dest || -L $dest ]]; then
+        log "Keeping existing ${dest} (not overwritten)"
+        return 0
+    fi
+    install_file "$src" "$dest" "$mode" root root
+}
+
+# ensure_dir DIR MODE OWNER GROUP: create if missing; existing dirs are left alone.
+ensure_dir() {
+    local d=$1 mode=$2 owner=$3 group=$4
+    # -d follows symlinks: a symlinked directory (e.g. logs on another disk) is left alone too.
+    if [[ -d $d ]]; then
+        log "Directory exists, left unchanged: ${d} ($(stat -L -c '%A %U:%G %C' -- "$d" 2>/dev/null || stat -L -c '%A %U:%G' -- "$d"))"
+        return 0
+    fi
+    [[ -e $d || -L $d ]] && die "${d} exists but is not a directory"
+    require_allowed_path "$d"
+    local parent
+    parent="$(dirname -- "$d")"
+    if [[ ! -d $parent ]]; then
+        ensure_dir "$parent" 0755 root root
+    fi
+    manifest_add createddir "$d"
+    install -d -m "$mode" -o "$owner" -g "$group" -- "$d"
+    relabel "$d"
+    log "Created directory ${d} (${mode} ${owner}:${group})"
+}
+
+service_unit_exists() {
+    systemctl cat -- "$SERVICE" >/dev/null 2>&1
+}
+
+# --------------------------------------------------------------------------
+# Setup: directories, log, lock
+# --------------------------------------------------------------------------
+init_dirs_and_log() {
+    if [[ -z $BASE_DIR ]]; then
+        if ((EUID == 0)); then
+            BASE_DIR="/root/nginx-mainline-updater"
+        else
+            BASE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/nginx-mainline-updater"
+        fi
+    fi
+    [[ $BASE_DIR == /* ]] || die "--base-dir must be an absolute path"
+    case "${BASE_DIR}/" in
+    */../* | */./*) die "--base-dir must not contain . or .. components" ;;
+    esac
+    case $BASE_DIR in
+    / | /etc | /etc/* | /usr | /usr/* | /var/lib/nginx* | /var/log/nginx*) die "--base-dir ${BASE_DIR} is not allowed" ;;
+    esac
+    install -d -m 0700 -- "$BASE_DIR" "$BASE_DIR/logs" "$BASE_DIR/runs" "$BASE_DIR/backups"
+    BASE_DIR="$(realpath -e -- "$BASE_DIR")"
+    LOG_FILE="${BASE_DIR}/logs/${RUN_ID}.log"
+    : >"$LOG_FILE"
+    chmod 0600 -- "$LOG_FILE"
+    exec > >(tee -a -- "$LOG_FILE") 2>&1
+    log "${SCRIPT_NAME} ${SCRIPT_VERSION} started (pid $$, uid ${EUID})"
+    log "Arguments: dry-run=${DRY_RUN} build-only=${BUILD_ONLY} yes=${ASSUME_YES} force=${FORCE} version=${PIN_VERSION:-latest} install-deps=${INSTALL_DEPS} no-start=${NO_START} enable=${ENABLE_SERVICE} create-module-loaders=${CREATE_LOADERS} default-files=${ADD_DEFAULTS} rollback=${ROLLBACK_DIR:-no}"
+    log "Base directory: ${BASE_DIR}"
+}
+
+acquire_lock() {
+    exec {LOCK_FD}>"${BASE_DIR}/.lock"
+    flock -n "$LOCK_FD" || die "Another ${SCRIPT_NAME} run holds ${BASE_DIR}/.lock"
+}
+
+# --------------------------------------------------------------------------
+# Preflight
+# --------------------------------------------------------------------------
+preflight() {
+    log "=== Preflight checks ==="
+    ((BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 4))) || die "bash >= 4.4 required"
+    [[ "$(uname -m)" == x86_64 ]] || die "This script is for x86_64 only"
+    if [[ -r /etc/fedora-release ]]; then
+        log "OS: $(</etc/fedora-release)"
+    else
+        warn "/etc/fedora-release not found; this script was written for Fedora"
+    fi
+
+    if ((EUID != 0)); then
+        if ((DRY_RUN || BUILD_ONLY)); then
+            warn "Not running as root: some checks may be incomplete."
+        else
+            die "Run as root (sudo) for installation. Use --dry-run or --build-only without root."
+        fi
+    fi
+
+    local t missing_tools=()
+    for t in "${REQUIRED_TOOLS[@]}"; do
+        command -v "$t" >/dev/null 2>&1 || missing_tools+=("$t")
+    done
+    ((${#missing_tools[@]} == 0)) || die "Missing required tools: ${missing_tools[*]} (dnf install curl gnupg2 tar gzip coreutils util-linux rpm perl-interpreter)"
+
+    if command -v selinuxenabled >/dev/null 2>&1 && selinuxenabled; then
+        SELINUX_ON=1
+        command -v restorecon >/dev/null 2>&1 || die "SELinux is enabled but restorecon is missing (dnf install policycoreutils)"
+        log "SELinux: enabled ($(getenforce 2>/dev/null || echo unknown))"
+    else
+        log "SELinux: disabled or not available"
+    fi
+
+    [[ $PERL_VENDORARCH == /* ]] || problem "Could not determine Perl installvendorarch"
+    log "Perl vendor arch directory: ${PERL_VENDORARCH}"
+
+    local free_kb
+    free_kb="$(df -Pk -- "$BASE_DIR" | awk 'NR == 2 { print $4 }')"
+    if [[ $free_kb =~ ^[0-9]+$ ]] && ((free_kb < 2 * 1024 * 1024)); then
+        problem "Less than 2 GiB free in ${BASE_DIR}"
+    fi
+
+    ((BUILD_ONLY)) && return 0
+
+    # --- Checks that only matter for installing on this system ---
+    if rpm -q nginx >/dev/null 2>&1; then
+        problem "The nginx RPM is installed ($(rpm -q nginx)). Remove it first; refusing to overwrite package files."
+    else
+        log "nginx RPM: not installed (expected)"
+    fi
+    local modpkgs
+    modpkgs="$(rpm -qa 'nginx-mod*' 'nginx-all-modules' 2>/dev/null || true)"
+    if [[ -n $modpkgs ]]; then
+        problem "nginx module RPMs are installed and own files in ${NGINX_MODULES_DIR}: ${modpkgs//$'\n'/ }"
+    fi
+    local p
+    for p in "$NGINX_BIN" "${NGINX_MODULES_DIR}/${DYNAMIC_MODULES[0]}" "${PERL_VENDORARCH}/nginx.pm"; do
+        if [[ -e $p ]] && rpm -qf -- "$p" >/dev/null 2>&1; then
+            problem "${p} belongs to an RPM ($(rpm -qf -- "$p")); refusing to overwrite package files."
+        fi
+    done
+    if rpm -q nginx-filesystem >/dev/null 2>&1; then
+        log "nginx-filesystem RPM is installed (owns directories only; fine)"
+    fi
+
+    [[ -d $NGINX_CONF_DIR ]] || problem "${NGINX_CONF_DIR} does not exist; refusing to install a default configuration."
+    [[ -f $NGINX_CONF ]] || problem "${NGINX_CONF} does not exist; refusing to install a default configuration."
+
+    if [[ $PERL_VENDORARCH == /* && ! -d "${PERL_VENDORARCH}/auto" ]]; then
+        problem "${PERL_VENDORARCH}/auto does not exist; cannot install the Perl module safely."
+    fi
+
+    for p in /usr/sbin/nginx /usr/local/sbin/nginx /usr/local/bin/nginx /usr/local/nginx/sbin/nginx; do
+        if [[ -e $p && ! $p -ef $NGINX_BIN ]]; then
+            warn "Another nginx binary exists at ${p}; it is not managed by this script."
+        fi
+    done
+}
+
+# --------------------------------------------------------------------------
+# Versions
+# --------------------------------------------------------------------------
+fetch_latest_mainline() {
+    local html section v maj min pat
+    html="$(curl "${CURL_OPTS[@]}" -- "$DOWNLOAD_PAGE")" || die "Could not fetch ${DOWNLOAD_PAGE}"
+    section=${html#*Mainline version}
+    [[ $section != "$html" ]] || die "Could not find the 'Mainline version' section on ${DOWNLOAD_PAGE}"
+    [[ $section == *"Stable version"* ]] || die "Could not find the 'Stable version' section on ${DOWNLOAD_PAGE}"
+    section=${section%%Stable version*}
+
+    local -a found=()
+    mapfile -t found < <(grep -oE 'nginx-[0-9]+\.[0-9]+\.[0-9]+\.tar\.gz' <<<"$section" | sed -E 's/^nginx-//; s/\.tar\.gz$//' | sort -u)
+    ((${#found[@]} == 1)) || die "Expected exactly one mainline version on the download page, found: ${found[*]:-none}"
+    v=${found[0]}
+    IFS=. read -r maj min pat <<<"$v"
+    ((min % 2 == 1)) || die "Version ${v} from the 'Mainline version' section has an even minor number; refusing (page layout changed?)"
+    : "$maj" "$pat"
+    printf '%s\n' "$v"
+}
+
+get_installed_version() {
+    if [[ -e $NGINX_BIN ]]; then
+        [[ -x $NGINX_BIN ]] || die "${NGINX_BIN} exists but is not executable"
+        local out v
+        out="$("$NGINX_BIN" -v 2>&1)" || die "${NGINX_BIN} -v failed: ${out}"
+        v="$(sed -n 's#^nginx version: nginx/\([0-9][0-9.]*\).*#\1#p' <<<"$out")"
+        [[ -n $v ]] || die "Could not parse version from: ${out}"
+        printf '%s\n' "$v"
+    fi
+}
+
+detect_versions() {
+    log "=== Version check ==="
+    if [[ -n $PIN_VERSION ]]; then
+        TARGET_VERSION=$PIN_VERSION
+        local maj min pat
+        IFS=. read -r maj min pat <<<"$TARGET_VERSION"
+        : "$maj" "$pat"
+        ((min % 2 == 1)) || warn "${TARGET_VERSION} is not a mainline version (even minor number)"
+        log "Target version (pinned): ${TARGET_VERSION}"
+    else
+        TARGET_VERSION="$(fetch_latest_mainline)"
+        log "Latest official mainline release: ${TARGET_VERSION}"
+    fi
+
+    INSTALLED_VERSION="$(get_installed_version)"
+    if [[ -z $INSTALLED_VERSION ]]; then
+        log "Installed version: none (${NGINX_BIN} not present)"
+        if [[ -r /root/nginx-build-info.txt ]]; then
+            log "Previous build info (/root/nginx-build-info.txt): $(head -n 1 /root/nginx-build-info.txt)"
+        fi
+    else
+        log "Installed version: ${INSTALLED_VERSION}"
+    fi
+}
+
+decide_update() {
+    ((BUILD_ONLY)) && return 0
+    if [[ -z $INSTALLED_VERSION ]]; then
+        log "nginx is not installed; ${TARGET_VERSION} will be a fresh install."
+    elif [[ $INSTALLED_VERSION == "$TARGET_VERSION" ]]; then
+        if ((FORCE)); then
+            log "${TARGET_VERSION} is already installed; rebuilding because of --force."
+        else
+            log "nginx ${INSTALLED_VERSION} is already the target version. Nothing to do (use --force to rebuild)."
+            exit 0
+        fi
+    elif version_gt "$INSTALLED_VERSION" "$TARGET_VERSION"; then
+        if ((ALLOW_DOWNGRADE)); then
+            warn "Downgrading ${INSTALLED_VERSION} -> ${TARGET_VERSION} (--allow-downgrade)."
+        else
+            problem "Installed ${INSTALLED_VERSION} is newer than ${TARGET_VERSION}. Use --allow-downgrade to continue."
+        fi
+    else
+        log "Update available: ${INSTALLED_VERSION} -> ${TARGET_VERSION}"
+    fi
+}
+
+# --------------------------------------------------------------------------
+# Build dependencies
+# --------------------------------------------------------------------------
+check_build_deps() {
+    log "=== Build dependencies ==="
+    local cap
+    MISSING_DEPS=()
+    for cap in "${BUILD_DEPS[@]}"; do
+        if rpm -q --whatprovides -- "$cap" >/dev/null 2>&1; then
+            log "  ok      ${cap} ($(rpm -q --whatprovides -- "$cap" | head -n 1))"
+        else
+            log "  MISSING ${cap}"
+            MISSING_DEPS+=("$cap")
+        fi
+    done
+    ((${#MISSING_DEPS[@]} == 0)) && return 0
+
+    local cmd="dnf install"
+    for cap in "${MISSING_DEPS[@]}"; do cmd+=" '${cap}'"; done
+    if ((DRY_RUN)); then
+        plan "Would need to install build dependencies: ${cmd}"
+        if ((!INSTALL_DEPS)); then
+            problem "Missing build dependencies (re-run with --install-deps, or run: ${cmd})"
+        fi
+    elif ((INSTALL_DEPS)); then
+        ((EUID == 0)) || die "--install-deps needs root"
+        log "Installing missing build dependencies: ${MISSING_DEPS[*]}"
+        dnf install -y -- "${MISSING_DEPS[@]}"
+    else
+        die "Missing build dependencies. Install them with: ${cmd}   (or re-run with --install-deps)"
+    fi
+}
+
+# --------------------------------------------------------------------------
+# Read-only inspection of the current system
+# --------------------------------------------------------------------------
+inspect_system() {
+    log "=== Current system state ==="
+
+    if getent group "$NGINX_GROUP" >/dev/null; then
+        log "Group ${NGINX_GROUP}: exists ($(getent group "$NGINX_GROUP"))"
+    else
+        plan "Group ${NGINX_GROUP} is missing and would be created (groupadd -r)"
+    fi
+    if getent passwd "$NGINX_USER" >/dev/null; then
+        log "User ${NGINX_USER}: exists ($(getent passwd "$NGINX_USER"))"
+    else
+        plan "User ${NGINX_USER} is missing and would be created (useradd -r, nologin, home ${NGINX_LIB_DIR})"
+    fi
+
+    local d
+    for d in "$NGINX_LIB_DIR" "$NGINX_TMP_DIR" "$NGINX_LOG_DIR" /usr/lib64/nginx "$NGINX_MODULES_DIR"; do
+        if [[ -d $d ]]; then
+            log "Directory ${d}: exists ($(stat -c '%a %U:%G' -- "$d"))"
+        else
+            plan "Directory ${d} is missing and would be created"
+        fi
+    done
+
+    if service_unit_exists; then
+        UNIT_EXISTS=1
+        log "systemd unit ${SERVICE}: exists and will NOT be modified:"
+        systemctl cat -- "$SERVICE" 2>/dev/null | sed 's/^/    /' || true
+        local execstart
+        execstart="$(systemctl show -p ExecStart --value -- "$SERVICE" 2>/dev/null || true)"
+        if [[ $execstart != *"/usr/bin/nginx"* && $execstart != *"/usr/sbin/nginx"* ]]; then
+            warn "The existing unit's ExecStart does not reference /usr/bin/nginx or /usr/sbin/nginx: ${execstart}"
+        fi
+    else
+        UNIT_EXISTS=0
+        plan "No ${SERVICE} unit exists; ${UNIT_ADMIN_PATH} would be created (Fedora-style unit)"
+    fi
+    if systemctl is-active --quiet -- "$SERVICE" 2>/dev/null; then
+        SERVICE_WAS_ACTIVE=1
+        log "Service ${SERVICE}: active (would be restarted after validation)"
+    else
+        SERVICE_WAS_ACTIVE=0
+        if ((NO_START)); then
+            log "Service ${SERVICE}: not active (would stay stopped: --no-start)"
+        else
+            log "Service ${SERVICE}: not active (would be started after validation)"
+        fi
+    fi
+
+    if ((ADD_DEFAULTS)); then
+        local f
+        for f in "${DEFAULT_CONF_FILES[@]}"; do
+            [[ -e "${NGINX_CONF_DIR}/${f}" ]] || plan "Missing standard file ${NGINX_CONF_DIR}/${f} would be added from the nginx source"
+        done
+    fi
+    [[ -e $HTML_DIR ]] || plan "${HTML_DIR} is missing; nginx's default index.html and 50x.html would be added there"
+
+    scan_config_module_usage
+}
+
+# Report load_module references and directives that need dynamic modules.
+# Informational only; "nginx -t" after installation is the authoritative check.
+scan_config_module_usage() {
+    [[ -d $NGINX_CONF_DIR ]] || return 0
+    log "--- Dynamic module references in the configuration ---"
+    local -a files=()
+    local -a roots=("$NGINX_CONF_DIR")
+    [[ -d $LOADER_DIR ]] && roots+=("$LOADER_DIR")
+    mapfile -t files < <(find "${roots[@]}" -xdev -type f -name '*.conf' -print | sort)
+    ((${#files[@]})) || {
+        log "No *.conf files found"
+        return 0
+    }
+
+    local line file path base status m
+    while IFS= read -r line; do
+        file=${line%%:*}
+        path="$(sed -E 's/.*load_module[[:space:]]+"?([^";[:space:]]+)"?.*/\1/' <<<"$line")"
+        [[ $path == /* ]] || path="${NGINX_PREFIX}/${path}"
+        base=${path##*/}
+        REFERENCED_MODULES[$base]=1
+        status="MISSING"
+        if [[ -e $path ]]; then
+            status="exists"
+        fi
+        if [[ ${path%/*} == "$NGINX_MODULES_DIR" ]]; then
+            for m in "${DYNAMIC_MODULES[@]}"; do
+                [[ $m == "$base" ]] && status="provided by this build"
+            done
+        fi
+        log "  ${file}: load_module ${path} -> ${status}"
+        [[ $status == MISSING ]] && warn "  ${path} is referenced but neither exists nor is built by this script (nginx -t will fail if this file is included)"
+    done < <(grep -HE '^[[:space:]]*load_module[[:space:]]' -- "${files[@]}" 2>/dev/null || true)
+
+    if grep -qE '^[[:space:]]*include[[:space:]]+/usr/share/nginx/modules/' -- "$NGINX_CONF" 2>/dev/null; then
+        if [[ -d $LOADER_DIR ]]; then
+            log "  nginx.conf includes ${LOADER_DIR}/*.conf (directory exists)"
+        else
+            log "  nginx.conf includes ${LOADER_DIR}/*.conf, but that directory does not exist (the module RPMs were removed)"
+        fi
+    fi
+
+    # directive regex -> module file
+    local -a checks=(
+        '^[[:space:]]*stream[[:space:]]*\{|ngx_stream_module.so'
+        '^[[:space:]]*mail[[:space:]]*\{|ngx_mail_module.so'
+        '^[[:space:]]*geoip_(country|city|org|proxy)[[:space:]]|ngx_http_geoip_module.so'
+        '^[[:space:]]*perl(_modules|_require|_set)?[[:space:]]|ngx_http_perl_module.so'
+        '^[[:space:]]*xslt_[a-z_]+[[:space:]]|ngx_http_xslt_filter_module.so'
+        '^[[:space:]]*image_filter[a-z_]*[[:space:]]|ngx_http_image_filter_module.so'
+    )
+    local c re mod hits
+    for c in "${checks[@]}"; do
+        re=${c%|*}
+        mod=${c##*|}
+        hits="$(grep -lE -- "$re" "${files[@]}" 2>/dev/null || true)"
+        if [[ -n $hits && -z ${REFERENCED_MODULES[$mod]:-} ]]; then
+            warn "  Directives needing ${mod} appear in: ${hits//$'\n'/ } but no load_module line loads it."
+            warn "  If those files are included, use --create-module-loaders or add: load_module ${NGINX_MODULES_DIR}/${mod};"
+        fi
+    done
+}
+
+# --------------------------------------------------------------------------
+# Download and verification
+# --------------------------------------------------------------------------
+prepare_run_dir() {
+    RUN_DIR="${BASE_DIR}/runs/${RUN_ID}"
+    DL_DIR="${RUN_DIR}/download"
+    STAGE_DIR="${RUN_DIR}/stage"
+    install -d -m 0700 -- "$RUN_DIR" "$DL_DIR" "${DL_DIR}/keys" "${RUN_DIR}/gnupg" "${RUN_DIR}/src"
+    export GNUPGHOME="${RUN_DIR}/gnupg"
+    log "Work directory: ${RUN_DIR}"
+}
+
+check_key_file() { # check_key_file FILE EXPECTED_FPR
+    local f=$1 want=$2 out npub primary
+    out="$(gpg --batch --no-tty --with-colons --show-keys -- "$f" 2>/dev/null)" || die "Cannot parse key file ${f}"
+    npub="$(awk -F: '$1 == "pub" { n++ } END { print n + 0 }' <<<"$out")"
+    primary="$(awk -F: '$1 == "pub" { p = 1; next } p && $1 == "fpr" { print $10; exit }' <<<"$out")"
+    ((npub == 1)) || die "Key file ${f} contains ${npub} primary keys; expected exactly 1"
+    [[ $primary == "$want" ]] || die "Key file ${f} has fingerprint ${primary:-none}, expected pinned ${want}. Refusing to trust it."
+    log "Key ${f##*/}: fingerprint ${primary} matches the pinned value"
+}
+
+is_trusted_fpr() {
+    local fpr=$1 entry
+    for entry in "${TRUSTED_KEYS[@]}"; do
+        [[ ${entry#* } == "$fpr" ]] && return 0
+    done
+    return 1
+}
+
+download_and_verify() {
+    log "=== Download and verify nginx ${TARGET_VERSION} ==="
+    local name="nginx-${TARGET_VERSION}"
+    local tarball="${DL_DIR}/${name}.tar.gz"
+    local sig="${tarball}.asc"
+
+    # 1. Signing keys: download, check against pinned fingerprints, and build a
+    #    dedicated keyring file used only for this verification. gpgv is used
+    #    for verifying: it needs no gpg-agent and ignores any trust database.
+    local keyring="${RUN_DIR}/gnupg/nginx-release-keys.gpg"
+    : >"$keyring"
+    local entry keyfile fpr
+    for entry in "${TRUSTED_KEYS[@]}"; do
+        keyfile=${entry%% *}
+        fpr=${entry#* }
+        download "${NGINX_ORG}/keys/${keyfile}" "${DL_DIR}/keys/${keyfile}"
+        check_key_file "${DL_DIR}/keys/${keyfile}" "$fpr"
+        gpg --batch --no-tty --yes --dearmor -o "${DL_DIR}/keys/${keyfile}.gpg" -- "${DL_DIR}/keys/${keyfile}" 2>>"${RUN_DIR}/gpg.log" ||
+            die "Converting ${keyfile} failed (see ${RUN_DIR}/gpg.log)"
+        cat -- "${DL_DIR}/keys/${keyfile}.gpg" >>"$keyring"
+    done
+    local -a ring=()
+    mapfile -t ring < <(gpg --batch --no-tty --with-colons --show-keys -- "$keyring" 2>/dev/null |
+        awk -F: '$1 == "pub" { p = 1; next } p && $1 == "fpr" { print $10; p = 0 }')
+    ((${#ring[@]} == ${#TRUSTED_KEYS[@]})) || die "Verification keyring has ${#ring[@]} keys, expected ${#TRUSTED_KEYS[@]}"
+    for fpr in "${ring[@]}"; do
+        is_trusted_fpr "$fpr" || die "Unexpected key ${fpr} in the verification keyring"
+    done
+
+    # 2. Tarball and signature.
+    download "${NGINX_ORG}/download/${name}.tar.gz" "$tarball"
+    download "${NGINX_ORG}/download/${name}.tar.gz.asc" "$sig"
+
+    # 3. Verify. Accept only GOODSIG+VALIDSIG whose primary key is pinned.
+    local status rc=0
+    status="$(gpgv --status-fd 1 --keyring "$keyring" -- "$sig" "$tarball" 2>>"${RUN_DIR}/gpg.log")" || rc=$?
+    printf '%s\n' "$status" >>"${RUN_DIR}/gpg-status.log"
+    ((rc == 0)) || die "Signature verification FAILED for ${name}.tar.gz (gpg exit ${rc}; see ${RUN_DIR}/gpg.log)"
+    if grep -qE '^\[GNUPG:\] (BADSIG|ERRSIG|EXPSIG|EXPKEYSIG|REVKEYSIG|NO_PUBKEY|NODATA)' <<<"$status"; then
+        die "Signature verification FAILED for ${name}.tar.gz: $(grep -E 'BADSIG|ERRSIG|EXPSIG|EXPKEYSIG|REVKEYSIG|NO_PUBKEY|NODATA' <<<"$status" | head -n 1)"
+    fi
+    local -a signers=()
+    mapfile -t signers < <(awk '$1 == "[GNUPG:]" && $2 == "VALIDSIG" { print (($12 != "") ? $12 : $3) }' <<<"$status")
+    local ngood
+    ngood="$(grep -c '^\[GNUPG:\] GOODSIG ' <<<"$status" || true)"
+    ((${#signers[@]} >= 1)) || die "No valid signature found on ${name}.tar.gz"
+    ((ngood == ${#signers[@]})) || die "GOODSIG/VALIDSIG count mismatch; refusing"
+    for fpr in "${signers[@]}"; do
+        is_trusted_fpr "$fpr" || die "Signature made by untrusted key ${fpr}; refusing"
+        log "Signature OK: made by pinned key ${fpr}"
+    done
+    log "SHA-256 ${name}.tar.gz: $(sha256sum -- "$tarball" | awk '{ print $1 }')"
+
+    # 4. Archive integrity and safe member names.
+    gzip -t -- "$tarball" || die "gzip integrity check failed"
+    local -a entries=()
+    mapfile -t entries < <(tar -tzf "$tarball")
+    ((${#entries[@]} > 0)) || die "Archive is empty"
+    local e
+    for e in "${entries[@]}"; do
+        [[ $e == "$name" || $e == "$name/" || $e == "$name/"* ]] || die "Unexpected archive member: ${e}"
+        case "/${e}/" in */../*) die "Archive member with '..': ${e}" ;; esac
+    done
+
+    # 5. Extract into a fresh directory and check the version in the source.
+    SRC_DIR="${RUN_DIR}/src/${name}"
+    [[ ! -e $SRC_DIR ]] || die "${SRC_DIR} already exists"
+    tar -xzf "$tarball" -C "${RUN_DIR}/src" --no-same-owner --no-same-permissions
+    local srcver
+    srcver="$(awk '$1 == "#define" && $2 == "NGINX_VERSION" { gsub(/"/, "", $3); print $3 }' "${SRC_DIR}/src/core/nginx.h")"
+    [[ $srcver == "$TARGET_VERSION" ]] || die "Source reports version '${srcver}', expected ${TARGET_VERSION}"
+    log "Source extracted to ${SRC_DIR} (version ${srcver} confirmed)"
+}
+
+# --------------------------------------------------------------------------
+# Build
+# --------------------------------------------------------------------------
+check_configure_options() {
+    local help
+    # nginx's "configure --help" exits with status 1 by design; validate the output instead.
+    help="$(cd -- "$SRC_DIR" && sh ./configure --help 2>&1 || true)"
+    grep -q -- '--prefix=PATH' <<<"$help" || die "./configure --help produced unexpected output"
+    local -A known=()
+    local tok
+    while read -r tok _; do
+        [[ $tok == --* ]] && known[$tok]=1
+    done <<<"$help"
+
+    local a name ok k
+    for a in "${CONFIGURE_ARGS[@]}"; do
+        ok=0
+        if [[ -n ${known[$a]:-} ]]; then
+            ok=1
+        elif [[ $a == *=* ]]; then
+            name=${a%%=*}
+            for k in "${!known[@]}"; do
+                if [[ $k == "${name}="* ]]; then
+                    ok=1
+                    break
+                fi
+            done
+        fi
+        ((ok)) || die "configure in nginx ${TARGET_VERSION} does not support: ${a%%=*}"
+    done
+    log "All configure options are supported by nginx ${TARGET_VERSION}"
+}
+
+test_compiler_flags() {
+    local s
+    for s in "${REQUIRED_SPEC_FILES[@]}"; do
+        [[ -f $s ]] || die "Missing ${s} (dnf install redhat-rpm-config)"
+    done
+    local -a cc=() ld=()
+    read -r -a cc <<<"$CC_OPT"
+    read -r -a ld <<<"$LD_OPT"
+    printf 'int main(void) { return 0; }\n' >"${RUN_DIR}/cc-test.c"
+    if ! gcc "${cc[@]}" "${RUN_DIR}/cc-test.c" -o "${RUN_DIR}/cc-test" "${ld[@]}" >"${RUN_DIR}/cc-test.log" 2>&1; then
+        cat -- "${RUN_DIR}/cc-test.log" >&2
+        die "The compiler rejects the configured CFLAGS/LDFLAGS (see above)"
+    fi
+    log "Compiler and linker accept the hardened flags"
+}
+
+build_nginx() {
+    log "=== Build nginx ${TARGET_VERSION} ==="
+    check_configure_options
+    test_compiler_flags
+    [[ -n $JOBS ]] || JOBS="$(nproc)"
+
+    (cd -- "$SRC_DIR" && run_to_log "${RUN_DIR}/configure.log" ./configure "${CONFIGURE_ARGS[@]}") ||
+        die "configure failed"
+    run_to_log "${RUN_DIR}/make.log" make -C "$SRC_DIR" -j"$JOBS" || die "make failed"
+
+    # Staged install. DESTDIR must be a non-empty absolute path inside RUN_DIR,
+    # otherwise "make install" would write to the live system.
+    [[ -n $STAGE_DIR && $STAGE_DIR == "${RUN_DIR}/stage" ]] || die "Internal error: bad staging directory"
+    [[ ! -e $STAGE_DIR ]] || die "${STAGE_DIR} already exists"
+    install -d -m 0755 -- "$STAGE_DIR"
+    run_to_log "${RUN_DIR}/make-install.log" make -C "$SRC_DIR" install DESTDIR="$STAGE_DIR" INSTALLDIRS=vendor ||
+        die "staged make install failed"
+}
+
+check_stage() {
+    log "=== Check staged build ==="
+    local bin="${STAGE_DIR}${NGINX_BIN}"
+    [[ -x $bin ]] || die "Staged binary missing: ${bin}"
+
+    local vout
+    vout="$("$bin" -V 2>&1)" || die "Staged binary does not run: ${vout}"
+    printf '%s\n' "$vout" >"${RUN_DIR}/nginx-V.txt"
+    grep -qxF "nginx version: nginx/${TARGET_VERSION}" <<<"$vout" || die "Staged binary reports wrong version"
+    grep -q -- '--with-http_json_module' <<<"$vout" || die "JSON module missing from build"
+    grep -q -- '--with-http_v3_module' <<<"$vout" || die "HTTP/3 missing from build"
+    local f
+    for f in "${FORBIDDEN_ARGS[@]}"; do
+        if grep -qF -- "$f" <<<"$vout"; then
+            die "Forbidden configure option present in build: ${f}"
+        fi
+    done
+    log "Staged binary: $(head -n 1 <<<"$vout"); $(grep '^built with' <<<"$vout")"
+
+    local -a built=()
+    mapfile -t built < <(find "${STAGE_DIR}${NGINX_MODULES_DIR}" -maxdepth 1 -type f -name '*.so' -printf '%f\n' | sort)
+    local -a expected=()
+    mapfile -t expected < <(printf '%s\n' "${DYNAMIC_MODULES[@]}" | sort)
+    [[ "${built[*]}" == "${expected[*]}" ]] || die "Built modules (${built[*]}) differ from expected (${expected[*]})"
+    log "Dynamic modules built: ${built[*]}"
+
+    [[ -f "${STAGE_DIR}${PERL_VENDORARCH}/nginx.pm" ]] || die "Staged Perl module missing: ${STAGE_DIR}${PERL_VENDORARCH}/nginx.pm"
+    [[ -f "${STAGE_DIR}${PERL_VENDORARCH}/auto/nginx/nginx.so" ]] || die "Staged Perl XS library missing: ${STAGE_DIR}${PERL_VENDORARCH}/auto/nginx/nginx.so"
+    log "Perl module staged under ${PERL_VENDORARCH}"
+
+    local obj missing
+    for obj in "$bin" "${STAGE_DIR}${NGINX_MODULES_DIR}"/*.so "${STAGE_DIR}${PERL_VENDORARCH}/auto/nginx/nginx.so"; do
+        missing="$(ldd -- "$obj" 2>&1 | grep 'not found' || true)"
+        [[ -z $missing ]] || die "Unresolved libraries in ${obj}: ${missing}"
+    done
+    log "All shared library dependencies resolve"
+
+    # Load every module into the new binary with a minimal config in the work dir.
+    local t="${RUN_DIR}/smoketest"
+    install -d -m 0700 -- "$t"
+    {
+        for f in "${DYNAMIC_MODULES[@]}"; do
+            printf 'load_module %s;\n' "${STAGE_DIR}${NGINX_MODULES_DIR}/${f}"
+        done
+        printf 'user nobody nobody;\npid %s/nginx.pid;\nlock_file %s/nginx.lock;\nerror_log stderr notice;\n' "$t" "$t"
+        printf 'events { worker_connections 16; }\n'
+    } >"${t}/nginx.conf"
+    run_to_log "${RUN_DIR}/smoketest.log" "$bin" -t -p "${t}/" -e stderr -c "${t}/nginx.conf" ||
+        die "The new binary cannot load its own dynamic modules"
+    log "Smoke test passed: new binary loads all ${#DYNAMIC_MODULES[@]} dynamic modules"
+}
+
+# --------------------------------------------------------------------------
+# Confirmation, backup
+# --------------------------------------------------------------------------
+confirm_install() {
+    ((ASSUME_YES)) && return 0
+    [[ -t 0 ]] || die "No terminal for confirmation; re-run with --yes to install non-interactively"
+    local ans=""
+    read -r -p "Install nginx ${TARGET_VERSION} (installed: ${INSTALLED_VERSION:-none}) now? [y/N] " ans
+    [[ $ans == y || $ans == Y || $ans == yes ]] || die "Aborted by user. Nothing was changed."
+}
+
+backup_current() {
+    log "=== Backup ==="
+    BACKUP_DIR="${BASE_DIR}/backups/${RUN_ID}_${INSTALLED_VERSION:-none}_to_${TARGET_VERSION}"
+    [[ ! -e $BACKUP_DIR ]] || die "${BACKUP_DIR} already exists"
+    install -d -m 0700 -- "$BACKUP_DIR" "${BACKUP_DIR}/files"
+    MANIFEST="${BACKUP_DIR}/manifest.tsv"
+    : >"$MANIFEST"
+    : >"${BACKUP_DIR}/state.env"
+    chmod 0600 -- "$MANIFEST" "${BACKUP_DIR}/state.env"
+
+    state_set OLD_VERSION "${INSTALLED_VERSION:-none}"
+    state_set NEW_VERSION "$TARGET_VERSION"
+    if [[ -e $NGINX_BIN ]]; then state_set PREV_BINARY_EXISTED 1; else state_set PREV_BINARY_EXISTED 0; fi
+    state_set SERVICE_WAS_ACTIVE "$SERVICE_WAS_ACTIVE"
+    state_set UNIT_EXISTED "$UNIT_EXISTS"
+    state_set ENABLED_BY_SCRIPT 0
+
+    if [[ -x $NGINX_BIN ]]; then
+        "$NGINX_BIN" -V >"${BACKUP_DIR}/nginx-V-old.txt" 2>&1 || true
+    fi
+
+    (
+        umask 077
+        tar --selinux --xattrs --acls -czpf "${BACKUP_DIR}/etc-nginx.tar.gz" -C / "${NGINX_CONF_DIR#/}"
+    ) || die "Backup of ${NGINX_CONF_DIR} failed"
+    tar -tzf "${BACKUP_DIR}/etc-nginx.tar.gz" >/dev/null || die "Backup archive of ${NGINX_CONF_DIR} is unreadable"
+    log "Backed up ${NGINX_CONF_DIR} -> ${BACKUP_DIR}/etc-nginx.tar.gz"
+
+    local -a extra=() p
+    for p in /etc/systemd/system/nginx.service /etc/systemd/system/nginx.service.d \
+        /usr/lib/systemd/system/nginx.service /etc/systemd/system/multi-user.target.wants/nginx.service \
+        /usr/lib64/nginx "$LOADER_DIR" "${PERL_VENDORARCH}/nginx.pm" "${PERL_VENDORARCH}/auto/nginx"; do
+        [[ -e $p || -L $p ]] && extra+=("${p#/}")
+    done
+    if ((${#extra[@]})); then
+        (
+            umask 077
+            tar --selinux --xattrs --acls -czpf "${BACKUP_DIR}/system-files.tar.gz" -C / -- "${extra[@]}"
+        ) || die "Backup of systemd/module files failed"
+        log "Backed up: ${extra[*]} -> ${BACKUP_DIR}/system-files.tar.gz"
+    fi
+    systemctl cat -- "$SERVICE" >"${BACKUP_DIR}/systemctl-cat.txt" 2>&1 || true
+    log "Backup directory: ${BACKUP_DIR}"
+}
+
+# --------------------------------------------------------------------------
+# Install
+# --------------------------------------------------------------------------
+write_unit_file() {
+    cat >"$1" <<'EOF'
+# Created by nginx-mainline-update.sh (nginx built from source).
+# Based on the unit shipped by the Fedora nginx RPM.
+[Unit]
+Description=The nginx HTTP and reverse proxy server
+After=network-online.target remote-fs.target nss-lookup.target
+Wants=network-online.target
+
+[Service]
+Type=forking
+PIDFile=/run/nginx.pid
+# nginx fails to start if /run/nginx.pid exists with the wrong SELinux
+# context, e.g. after running "nginx -t" from a shell.
+ExecStartPre=/usr/bin/rm -f /run/nginx.pid
+ExecStartPre=/usr/bin/nginx -t
+ExecStart=/usr/bin/nginx
+ExecReload=/usr/bin/nginx -t
+ExecReload=/bin/kill -s HUP $MAINPID
+KillSignal=SIGQUIT
+TimeoutStopSec=5
+KillMode=mixed
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
+EOF
+}
+
+ensure_user_group() {
+    if ! getent group "$NGINX_GROUP" >/dev/null; then
+        groupadd -r -- "$NGINX_GROUP"
+        log "Created system group ${NGINX_GROUP}"
+    fi
+    if ! getent passwd "$NGINX_USER" >/dev/null; then
+        useradd -r -g "$NGINX_GROUP" -d "$NGINX_LIB_DIR" -s /sbin/nologin -c "Nginx web server" -- "$NGINX_USER"
+        log "Created system user ${NGINX_USER}"
+    fi
+}
+
+install_new() {
+    log "=== Install nginx ${TARGET_VERSION} ==="
+    INSTALL_STARTED=1
+
+    ensure_user_group
+
+    # Runtime directories (modes as in the Fedora RPM). Existing ones are untouched.
+    ensure_dir "$NGINX_LIB_DIR" 0770 "$NGINX_USER" root
+    ensure_dir "$NGINX_TMP_DIR" 0770 "$NGINX_USER" root
+    ensure_dir "$NGINX_LOG_DIR" 0711 root root
+    ensure_dir "$NGINX_MODULES_DIR" 0755 root root
+
+    # Dynamic modules (atomic rename; a running nginx keeps its mapped copies).
+    local m
+    for m in "${DYNAMIC_MODULES[@]}"; do
+        install_file "${STAGE_DIR}${NGINX_MODULES_DIR}/${m}" "${NGINX_MODULES_DIR}/${m}" 0755 root root
+    done
+
+    # Perl module (nginx.pm + XS library) in the Perl vendor directory.
+    ensure_dir "${PERL_VENDORARCH}/auto/nginx" 0755 root root
+    install_file "${STAGE_DIR}${PERL_VENDORARCH}/nginx.pm" "${PERL_VENDORARCH}/nginx.pm" 0644 root root
+    install_file "${STAGE_DIR}${PERL_VENDORARCH}/auto/nginx/nginx.so" "${PERL_VENDORARCH}/auto/nginx/nginx.so" 0755 root root
+
+    # Missing standard files only; nothing existing is overwritten.
+    if ((ADD_DEFAULTS)); then
+        local f
+        for f in "${DEFAULT_CONF_FILES[@]}"; do
+            install_if_absent "${STAGE_DIR}${NGINX_CONF_DIR}/${f}" "${NGINX_CONF_DIR}/${f}" 0644
+        done
+    fi
+    if [[ ! -e $HTML_DIR ]]; then
+        ensure_dir "$HTML_DIR" 0755 root root
+        install_if_absent "${STAGE_DIR}${HTML_DIR}/index.html" "${HTML_DIR}/index.html" 0644
+        install_if_absent "${STAGE_DIR}${HTML_DIR}/50x.html" "${HTML_DIR}/50x.html" 0644
+    fi
+
+    if ((CREATE_LOADERS)); then
+        create_module_loaders
+    fi
+
+    # The binary itself (atomic rename).
+    install_file "${STAGE_DIR}${NGINX_BIN}" "$NGINX_BIN" 0755 root root
+
+    if ((SELINUX_ON)); then
+        local ctx
+        ctx="$(stat -c '%C' -- "$NGINX_BIN" 2>/dev/null || true)"
+        if [[ $ctx != *:httpd_exec_t:* ]]; then
+            warn "${NGINX_BIN} has SELinux context '${ctx}', expected httpd_exec_t. nginx would not run confined."
+            warn "Fix with: semanage fcontext -a -t httpd_exec_t '/usr/bin/nginx' && restorecon -v /usr/bin/nginx"
+        else
+            log "SELinux context of ${NGINX_BIN}: ${ctx}"
+        fi
+    fi
+
+    # systemd unit: only created when none exists anywhere.
+    if service_unit_exists; then
+        log "Keeping existing ${SERVICE} unit unchanged"
+    else
+        write_unit_file "${RUN_DIR}/nginx.service"
+        install_file "${RUN_DIR}/nginx.service" "$UNIT_ADMIN_PATH" 0644 root root
+        systemctl daemon-reload
+        log "Created ${UNIT_ADMIN_PATH} and reloaded systemd"
+    fi
+}
+
+create_module_loaders() {
+    ensure_dir "$LOADER_DIR" 0755 root root
+    local -a spec=(
+        "mod-http-geoip.conf|ngx_http_geoip_module.so"
+        "mod-http-image-filter.conf|ngx_http_image_filter_module.so"
+        "mod-http-perl.conf|ngx_http_perl_module.so"
+        "mod-http-xslt-filter.conf|ngx_http_xslt_filter_module.so"
+        "mod-mail.conf|ngx_mail_module.so"
+        "mod-stream.conf|ngx_stream_module.so ngx_stream_geoip_module.so"
+    )
+    local s file mods m skip tmp
+    for s in "${spec[@]}"; do
+        file=${s%%|*}
+        mods=${s#*|}
+        skip=0
+        for m in $mods; do
+            [[ -n ${REFERENCED_MODULES[$m]:-} ]] && skip=1
+        done
+        if ((skip)); then
+            log "Not creating ${LOADER_DIR}/${file}: your configuration already loads one of: ${mods}"
+            continue
+        fi
+        tmp="${RUN_DIR}/${file}"
+        : >"$tmp"
+        for m in $mods; do
+            printf 'load_module "%s/%s";\n' "$NGINX_MODULES_DIR" "$m" >>"$tmp"
+        done
+        install_if_absent "$tmp" "${LOADER_DIR}/${file}" 0644
+    done
+}
+
+validate_installed() {
+    log "=== Validate installation ==="
+    local out
+    out="$("$NGINX_BIN" -v 2>&1)" || die "Installed binary does not run: ${out}"
+    [[ $out == "nginx version: nginx/${TARGET_VERSION}" ]] || die "Installed binary reports '${out}'"
+    if ! out="$("$NGINX_BIN" -t -c "$NGINX_CONF" 2>&1)"; then
+        printf '%s\n' "$out" | sed 's/^/    /' >&2
+        die "nginx -t FAILED with your configuration"
+    fi
+    printf '%s\n' "$out" | sed 's/^/    /'
+    log "nginx -t passed"
+}
+
+wait_active() {
+    local i
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+        systemctl is-active --quiet -- "$SERVICE" && return 0
+        sleep 1
+        : "$i"
+    done
+    return 1
+}
+
+apply_service() {
+    log "=== Service ==="
+    local verb=""
+    if ((SERVICE_WAS_ACTIVE)); then
+        verb="restart"
+        log "Restarting ${SERVICE} (new binary needs a restart; config already validated)"
+    elif ((NO_START)); then
+        log "${SERVICE} is not running and --no-start was given; not starting it"
+    else
+        verb="start"
+        log "Starting ${SERVICE}"
+    fi
+
+    if [[ -n $verb ]]; then
+        if ! systemctl "$verb" -- "$SERVICE"; then
+            journalctl -u "$SERVICE" -n 40 --no-pager >&2 || true
+            die "systemctl ${verb} ${SERVICE} failed"
+        fi
+        if ! wait_active; then
+            journalctl -u "$SERVICE" -n 40 --no-pager >&2 || true
+            die "${SERVICE} did not become active"
+        fi
+        local mainpid exe
+        mainpid="$(systemctl show -p MainPID --value -- "$SERVICE")"
+        exe="$(readlink -- "/proc/${mainpid}/exe" 2>/dev/null || true)"
+        # After the atomic replace, an old process shows "<path> (deleted)".
+        [[ $exe == "$NGINX_BIN" ]] ||
+            die "${SERVICE} MainPID ${mainpid} runs '${exe:-unknown}', not the new ${NGINX_BIN}"
+        log "${SERVICE} is active and runs the new binary (MainPID ${mainpid}, exe ${exe})"
+        if ((SELINUX_ON)) && [[ -r /proc/${mainpid}/attr/current ]]; then
+            log "nginx master process SELinux domain: $(tr -d '\0' <"/proc/${mainpid}/attr/current")"
+        fi
+    fi
+
+    if ((ENABLE_SERVICE)); then
+        if ! systemctl is-enabled --quiet -- "$SERVICE" 2>/dev/null; then
+            systemctl enable -- "$SERVICE"
+            state_set ENABLED_BY_SCRIPT 1
+            log "Enabled ${SERVICE}"
+        else
+            log "${SERVICE} is already enabled"
+        fi
+    fi
+}
+
+# --------------------------------------------------------------------------
+# Rollback (automatic and --rollback)
+# --------------------------------------------------------------------------
+restore_from_backup() {
+    local bdir=$1 p=$2
+    local src="${bdir}/files${p}"
+    [[ -e $src || -L $src ]] || {
+        err "Backup copy missing: ${src}"
+        return 1
+    }
+    local tmp
+    tmp="$(dirname -- "$p")/.${p##*/}.restore.$$"
+    cp -a --preserve=all -- "$src" "$tmp" && mv -fT -- "$tmp" "$p" && log "Restored ${p} (with its original SELinux context)"
+}
+
+rollback() {
+    local bdir=$1 mode=$2
+    ROLLBACK_RUNNING=1
+    trap '' INT TERM HUP
+    set +e
+    local manifest="${bdir}/manifest.tsv"
+    if [[ ! -f $manifest ]]; then
+        err "No manifest at ${manifest}; nothing to roll back."
+        return 1
+    fi
+    log "=== Rollback (${mode}) from ${bdir} ==="
+    local prev_bin was_active enabled_by_us failures=0
+    prev_bin="$(state_get "$bdir" PREV_BINARY_EXISTED)"
+    was_active="$(state_get "$bdir" SERVICE_WAS_ACTIVE)"
+    enabled_by_us="$(state_get "$bdir" ENABLED_BY_SCRIPT)"
+
+    if [[ $prev_bin != 1 ]] && systemctl is-active --quiet -- "$SERVICE" 2>/dev/null; then
+        log "Stopping ${SERVICE}: there was no previous nginx binary to fall back to"
+        systemctl stop -- "$SERVICE" || failures=$((failures + 1))
+    fi
+    if [[ $enabled_by_us == 1 ]]; then
+        systemctl disable -- "$SERVICE" && log "Disabled ${SERVICE} (it was enabled by this script)"
+    fi
+
+    local type path
+    while IFS=$'\t' read -r type path; do
+        [[ -n $type ]] || continue
+        if ! path_is_allowed "$path"; then
+            err "Skipping manifest entry outside the allowed paths: ${path}"
+            failures=$((failures + 1))
+            continue
+        fi
+        case $type in
+        replaced)
+            restore_from_backup "$bdir" "$path" || failures=$((failures + 1))
+            ;;
+        created)
+            # Moved aside, not deleted: the file may have been edited since the update.
+            if [[ -f $path || -L $path ]]; then
+                local keep="${bdir}/removed-by-rollback${path}"
+                if mkdir -p -- "${keep%/*}" && mv -f -- "$path" "$keep"; then
+                    log "Removed ${path} (copy kept at ${keep})"
+                else
+                    failures=$((failures + 1))
+                fi
+            fi
+            ;;
+        createddir)
+            if [[ -d $path ]]; then
+                if rmdir -- "$path" 2>/dev/null; then
+                    log "Removed directory ${path}"
+                else
+                    warn "Kept non-empty directory ${path}"
+                fi
+            fi
+            ;;
+        *)
+            err "Unknown manifest entry type '${type}' for ${path}"
+            failures=$((failures + 1))
+            ;;
+        esac
+    done < <(tac -- "$manifest")
+
+    systemctl daemon-reload || failures=$((failures + 1))
+
+    if [[ $prev_bin == 1 ]]; then
+        if "$NGINX_BIN" -t -c "$NGINX_CONF"; then
+            if [[ $was_active == 1 ]]; then
+                log "Restarting ${SERVICE} with the restored binary"
+                if ! systemctl restart -- "$SERVICE"; then
+                    err "Restart with the restored binary failed"
+                    failures=$((failures + 1))
+                fi
+            elif systemctl is-active --quiet -- "$SERVICE"; then
+                systemctl stop -- "$SERVICE"
+                log "Stopped ${SERVICE} (it was not running before the update)"
+            fi
+        else
+            err "The restored nginx fails 'nginx -t'; service left as is"
+            failures=$((failures + 1))
+        fi
+    fi
+
+    printf 'mode=%s\ndate=%s\nfailures=%s\n' "$mode" "$(date -Is)" "$failures" >"${bdir}/ROLLED_BACK"
+    ROLLBACK_RUNNING=0
+    ((failures == 0))
+}
+
+manual_rollback() {
+    ((EUID == 0)) || die "--rollback needs root"
+    local dir
+    dir="$(realpath -e -- "$ROLLBACK_DIR")" || die "No such directory: ${ROLLBACK_DIR}"
+    [[ $dir == "${BASE_DIR}/backups/"* ]] || die "${dir} is not inside ${BASE_DIR}/backups"
+    [[ -f "${dir}/manifest.tsv" && -f "${dir}/state.env" ]] || die "${dir} has no manifest.tsv/state.env"
+    if [[ -e "${dir}/ROLLED_BACK" ]] && ((!FORCE)); then
+        die "${dir} was already rolled back ($(tr '\n' ' ' <"${dir}/ROLLED_BACK")). Use --force to repeat."
+    fi
+    local other
+    while IFS= read -r other; do
+        # An empty manifest means that run failed before changing anything.
+        if [[ $other > $dir && -s "${other}/manifest.tsv" && ! -e "${other}/ROLLED_BACK" ]] && ((!FORCE)); then
+            die "A newer update (${other}) has not been rolled back. Roll that back first (or use --force)."
+        fi
+    done < <(find "${BASE_DIR}/backups" -mindepth 1 -maxdepth 1 -type d | sort)
+
+    log "Rollback target: ${dir}"
+    log "Update being undone: $(state_get "$dir" OLD_VERSION) -> $(state_get "$dir" NEW_VERSION)"
+    log "Manifest:"
+    sed 's/^/    /' -- "${dir}/manifest.tsv"
+    if ((!ASSUME_YES)); then
+        [[ -t 0 ]] || die "No terminal for confirmation; use --yes"
+        local ans=""
+        read -r -p "Roll back these changes? [y/N] " ans
+        [[ $ans == y || $ans == Y || $ans == yes ]] || die "Aborted by user"
+    fi
+    BACKUP_DIR=$dir
+    if rollback "$dir" manual; then
+        log "Manual rollback completed."
+    else
+        die "Manual rollback completed WITH ERRORS; check the messages above."
+    fi
+}
+
+# --------------------------------------------------------------------------
+# Main
+# --------------------------------------------------------------------------
+print_summary() {
+    log "=== Done ==="
+    log "nginx ${INSTALLED_VERSION:-none} -> ${TARGET_VERSION} installed at ${NGINX_BIN}"
+    log "Backup and rollback data: ${BACKUP_DIR}"
+    log "Undo with: $0 --rollback '${BACKUP_DIR}'"
+    log "Build directory kept: ${RUN_DIR}"
+    "$NGINX_BIN" -V >"${BASE_DIR}/nginx-build-info-${TARGET_VERSION}.txt" 2>&1 || true
+    log "Build info saved: ${BASE_DIR}/nginx-build-info-${TARGET_VERSION}.txt"
+}
+
+main() {
+    parse_args "$@"
+    if [[ -n $ROLLBACK_DIR || $DRY_RUN -eq 0 && $BUILD_ONLY -eq 0 ]]; then
+        ((EUID == 0)) || die "Run as root (sudo). Use --dry-run or --build-only without root."
+    fi
+    init_dirs_and_log
+    acquire_lock
+    init_allowed_paths
+
+    if [[ -n $ROLLBACK_DIR ]]; then
+        manual_rollback
+        return 0
+    fi
+
+    preflight
+    detect_versions
+    decide_update
+    check_build_deps
+    ((BUILD_ONLY)) || inspect_system
+    prepare_run_dir
+    download_and_verify
+
+    if ((DRY_RUN)); then
+        plan "Would build nginx ${TARGET_VERSION} with:"
+        printf '    %q\n' ./configure "${CONFIGURE_ARGS[@]}"
+        plan "Would back up ${NGINX_CONF_DIR}, the systemd unit and existing nginx files to ${BASE_DIR}/backups/"
+        plan "Would install ${NGINX_BIN}, ${#DYNAMIC_MODULES[@]} modules in ${NGINX_MODULES_DIR}, and the Perl module in ${PERL_VENDORARCH}"
+        local svc_action="start"
+        if ((SERVICE_WAS_ACTIVE)); then
+            svc_action="restart"
+        elif ((NO_START)); then
+            svc_action="leave stopped"
+        fi
+        plan "Would run 'nginx -t', then ${svc_action} ${SERVICE}"
+        if ((DRY_PROBLEMS)); then
+            err "Dry run found ${DRY_PROBLEMS} blocking problem(s); see BLOCKER lines above."
+            exit 2
+        fi
+        log "Dry run complete. Nothing outside ${BASE_DIR} was changed."
+        return 0
+    fi
+
+    build_nginx
+    check_stage
+    if ((BUILD_ONLY)); then
+        log "Build-only complete. Staged files: ${STAGE_DIR}. Nothing outside ${BASE_DIR} was changed."
+        return 0
+    fi
+
+    confirm_install
+    backup_current
+    install_new
+    validate_installed
+    apply_service
+    SUCCESS=1
+    print_summary
+}
+
+main "$@"
